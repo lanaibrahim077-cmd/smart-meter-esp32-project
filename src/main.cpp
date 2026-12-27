@@ -384,8 +384,6 @@ void handleWiFiInfo() {
   if (!checkAdmin()) return;
 
   bool connected = WiFi.status() == WL_CONNECTED;
-
-  // Encode karakter khusus untuk JSON
   String name = staSsid;
   String escaped;
 
@@ -395,15 +393,16 @@ void handleWiFiInfo() {
     if (c == '"' || c == '\\') {
       escaped += '\\';
       escaped += c;
-    }
-    else if ((unsigned char)c >= 32) {
+    } else if ((unsigned char)c >= 32) {
       escaped += c;
     }
   }
 
   String j = "{\"connected\":";
   j += connected ? "true" : "false";
-  j += ",\"ssid\":\"" + escaped + "\",\"ip\":\"";
+  j += ",\"ssid\":\"";
+  j += escaped;
+  j += "\",\"ip\":\"";
 
   if (connected) {
     j += WiFi.localIP().toString();
