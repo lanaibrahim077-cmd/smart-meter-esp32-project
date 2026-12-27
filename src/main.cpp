@@ -231,12 +231,30 @@ void handleSerial() {
 void startWiFiDual() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+
+  WiFi.softAPConfig(
+    IPAddress(192, 168, 4, 1),
+    IPAddress(192, 168, 4, 1),
+    IPAddress(255, 255, 255, 0)
+  );
+
   bool ok = WiFi.softAP(ap_ssid, ap_pass);
+
   Serial.println("\n=== SMART METER X6 (ESP32) ===");
-  if (ok) { Serial.print("AP: "); Serial.print(ap_ssid); Serial.print("  IP: "); Serial.println(WiFi.softAPIP()); }
-  WiFi.begin(sta_ssid, sta_pass);
-  Serial.printf("Menghubungkan ke hotspot (%s)...\n", sta_ssid);
+
+  if (ok) {
+    Serial.print("AP: ");
+    Serial.print(ap_ssid);
+    Serial.print(" IP: ");
+    Serial.println(WiFi.softAPIP());
+  }
+
+  WiFi.begin(staSsid.c_str(), staPass.c_str());
+
+  Serial.printf(
+    "Menghubungkan ke hotspot (%s)...\n",
+    staSsid.c_str()
+  );
 }
 
 // =====================================================
