@@ -33,12 +33,14 @@ WiFiClientSecure secured_client;
 UniversalTelegramBot bot("", secured_client);  // token diisi dari NVS / web
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 WebServer server(80);
+String webSession;
+const char* LOGIN_EMAIL = "admin@meter.local";
 Preferences prefs;
 
-const char* ap_ssid  = "SmartMeterX6";
+const char* ap_ssid  = "POWER MONITOR";
 const char* ap_pass  = "12345678";
-const char* sta_ssid = STA_SSID;
-const char* sta_pass = STA_PASS;
+String staSsid, staPass;
+unsigned long lastWiFiRetry = 0;
 
 // ---------------- KONFIGURASI SENSOR -----------------
 // Divider: (4k7+4k7) atas, (4k7+4k7) bawah -> rasio 0.5
@@ -170,6 +172,8 @@ void loadCalibration() {
   noiseI_mV    = prefs.getFloat("nz", noiseI_mV);
   tgToken      = prefs.getString("tgt", "");
   tgChatId     = prefs.getString("tgc", "");
+  staSsid = prefs.getString("wifiSsid", STA_SSID);
+  staPass = prefs.getString("wifiPass", STA_PASS);
 }
 
 void printCal() {
@@ -214,7 +218,7 @@ void handleSerial() {
   } else if (cmd == "show") {
     printCal();
   } else if (cmd == "factory") {
-    prefs.clear();
+    prefs.remove("vs"); prefs.remove("is"); prefs.remove("nz");
     Serial.println("Kalibrasi dihapus. Restart ESP32.");
   } else {
     Serial.println("Perintah: zero | cv <V> | ci <A> | raw | show | factory");
@@ -297,9 +301,39 @@ bool resetSystemIfAllowed() {
   return true;
 }
 
-void handleRoot() { server.send_P(200, "text/html", MAIN_page); }
+bool isLoggedIn() {
+  String cookie = server.header("Cookie");
+  String key = "PMSESSION=";
+  int pos = cookie.indexOf(key);
+  if (pos < 0 || !webSession.length()) return false;
+  int start = pos + key.length(), end = cookie.indexOf(';', start);
+  String value = end < 0 ? cookie.substring(start) : cookie.substring(start, end);
+  value.trim();
+  return value == webSession;
+}
+bool requireLogin() {
+  if (isLoggedIn()) return true;
+  server.send(401, "text/plain", "Silakan login kembali.");
+  return false;
+}
+void handleRoot() {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html", isLoggedIn() ? MAIN_page : LOGIN_page);
+}
+void handleLogin() {
+  if (server.arg("email") != LOGIN_EMAIL || server.arg("pass") != WEB_TOKEN) {
+    server.send(401, "text/plain", "Email atau password salah."); return;
+  }
+  server.sendHeader("Set-Cookie", "PMSESSION=" + webSession + "; Path=/; HttpOnly; SameSite=Strict");
+  server.send(200, "text/plain", "Login berhasil.");
+}
+void handleLogout() {
+  server.sendHeader("Set-Cookie", "PMSESSION=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+  server.send(200, "text/plain", "Logout berhasil.");
+}
 
 void handleData() {
+  if (!requireLogin()) return;
   String json = "{";
   json += "\"current\":" + String(current, 2) + ",";
   json += "\"voltage\":" + String(voltageV, 1) + ",";
@@ -314,8 +348,8 @@ void handleData() {
 }
 
 void handleAddLimit() {
-  if (!(server.hasArg("token") && server.hasArg("add"))) { server.send(400, "text/plain", "Parameter tidak valid"); return; }
-  if (server.arg("token") != WEB_TOKEN) { server.send(403, "text/plain", "Token akses salah!"); return; }
+  if (!requireLogin()) return;
+  if (!server.hasArg("add")) { server.send(400, "text/plain", "Parameter tidak valid"); return; }
 
   float tambahan = server.arg("add").toFloat();
   if (tambahan <= 0) { server.send(400, "text/plain", "Parameter tidak valid"); return; }
@@ -326,6 +360,7 @@ void handleAddLimit() {
 }
 
 void handleReset() {
+  if (!requireLogin()) return;
   if (!relayTripped) { server.send(409, "text/plain", "SISTEM BELUM TRIP"); return; }
   if (energy >= energyLimitKWh) { server.send(403, "text/plain", "RESET DITOLAK! TAMBAH LIMIT ENERGI TERLEBIH DAHULU."); return; }
   if (resetSystemIfAllowed()) server.send(200, "text/plain", "RESET OK - SISTEM NORMAL");
@@ -341,15 +376,49 @@ String maskToken(const String& t) {
   return "****" + t.substring(t.length() - 4);
 }
 
-bool checkAdmin() {
-  if (server.arg("token") != WEB_TOKEN) {
-    server.send(403, "text/plain", "Token akses salah!");
-    return false;
+bool checkAdmin() { return requireLogin(); }
+
+// WiFi STA configuration (AP tetap aktif)
+void handleWiFiInfo() {
+  if (!checkAdmin()) return;
+  bool connected = WiFi.status() == WL_CONNECTED;
+  // SSID dapat berisi karakter khusus; encode untuk JSON.
+  String name = staSsid;
+  String escaped;
+  for (unsigned int i = 0; i < name.length(); ++i) {
+    char c = name[i];
+    if (c == '"' || c == '\\\\') { escaped += '\\\\'; escaped += c; }
+    else if ((unsigned char)c >= 32) escaped += c;
   }
-  return true;
+  String j = "{\\"connected\\":";
+  j += connected ? "true" : "false";
+  j += ",\\"ssid\\":\\"" + escaped + "\\",\\"ip\\":\\"";
+  if (connected) j += WiFi.localIP().toString();
+  j += "\\"}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
+}
+
+void handleWiFiSave() {
+  if (!checkAdmin()) return;
+  if (!server.hasArg("ssid") || !server.hasArg("pass")) {
+    server.send(400, "text/plain", "SSID dan password wajib dikirim."); return;
+  }
+  String ssid = server.arg("ssid"), pass = server.arg("pass");
+  if (!ssid.length() || ssid.length() > 32 || pass.length() > 64) {
+    server.send(400, "text/plain", "Panjang SSID/password tidak valid."); return;
+  }
+  staSsid = ssid; staPass = pass;
+  prefs.putString("wifiSsid", staSsid);
+  prefs.putString("wifiPass", staPass);
+  server.send(200, "text/plain", "WiFi tersimpan. Mencoba koneksi.");
+  WiFi.disconnect(false, false);
+  WiFi.begin(staSsid.c_str(), staPass.c_str());
+  lastWiFiRetry = millis();
 }
 
 void handleTelegramInfo() {
+  if (!requireLogin()) return;
   String j = "{\"configured\":";
   j += (tgToken.length() && tgChatId.length()) ? "true" : "false";
   j += ",\"tokenHint\":\"" + maskToken(tgToken) + "\"}";
@@ -427,11 +496,18 @@ void setup() {
 
   secured_client.setInsecure();
   startWiFiDual();
+  webSession = String((uint32_t)esp_random(), HEX) + String((uint32_t)esp_random(), HEX);
+  const char* headers[] = {"Cookie"};
+  server.collectHeaders(headers, 1);
+  server.on("/login", HTTP_POST, handleLogin);
+  server.on("/logout", HTTP_POST, handleLogout);
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/data", HTTP_GET, handleData);
   server.on("/addlimit", HTTP_POST, handleAddLimit);
   server.on("/reset", HTTP_POST, handleReset);
+  server.on("/wifi", HTTP_GET, handleWiFiInfo);
+  server.on("/wifi", HTTP_POST, handleWiFiSave);
   server.on("/telegram", HTTP_GET, handleTelegramInfo);
   server.on("/telegram", HTTP_POST, handleTelegramSave);
   server.on("/telegramtest", HTTP_POST, handleTelegramTest);
@@ -451,6 +527,11 @@ void setup() {
 // =====================================================
 void loop() {
   server.handleClient();
+  if (staSsid.length() && WiFi.status() != WL_CONNECTED &&
+      millis() - lastWiFiRetry >= 30000UL) {
+    lastWiFiRetry = millis();
+    WiFi.reconnect();
+  }
   handleSerial();
   unsigned long now = millis();
 
