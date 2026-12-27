@@ -379,22 +379,38 @@ String maskToken(const String& t) {
 bool checkAdmin() { return requireLogin(); }
 
 // WiFi STA configuration (AP tetap aktif)
+// WiFi STA configuration (AP tetap aktif)
 void handleWiFiInfo() {
   if (!checkAdmin()) return;
+
   bool connected = WiFi.status() == WL_CONNECTED;
-  // SSID dapat berisi karakter khusus; encode untuk JSON.
+
+  // Encode karakter khusus untuk JSON
   String name = staSsid;
   String escaped;
+
   for (unsigned int i = 0; i < name.length(); ++i) {
     char c = name[i];
-    if (c == '"' || c == '\\\\') { escaped += '\\\\'; escaped += c; }
-    else if ((unsigned char)c >= 32) escaped += c;
+
+    if (c == '"' || c == '\\') {
+      escaped += '\\';
+      escaped += c;
+    }
+    else if ((unsigned char)c >= 32) {
+      escaped += c;
+    }
   }
-  String j = "{\\"connected\\":";
+
+  String j = "{\"connected\":";
   j += connected ? "true" : "false";
-  j += ",\\"ssid\\":\\"" + escaped + "\\",\\"ip\\":\\"";
-  if (connected) j += WiFi.localIP().toString();
-  j += "\\"}";
+  j += ",\"ssid\":\"" + escaped + "\",\"ip\":\"";
+
+  if (connected) {
+    j += WiFi.localIP().toString();
+  }
+
+  j += "\"}";
+
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", j);
 }
